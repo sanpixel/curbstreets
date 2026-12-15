@@ -1,8 +1,8 @@
 // Curbstreets: names one vehicle from one photo, with a value estimate. Server only.
 //
-// Claude (ANTHROPIC_API_KEY on Vercel) when set, through the Anthropic SDK with structured outputs, so the
-// answer is always schema-valid JSON. Gemini Flash (GEMINI_API_KEY) is the alternative. Either way the
-// app gets the same Identity object.
+// Claude, one of three ways, first that's set: ANTHROPIC_API_KEY here (Anthropic SDK, structured outputs);
+// or through baseline, which already holds a Claude key (CURB_SHARED_SECRET, shared with baseline); or
+// Gemini Flash (GEMINI_API_KEY). Either way the app gets the same Identity object.
 import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { z } from "zod";
@@ -54,11 +54,27 @@ const SCHEMA = {
 
 const has = (k: string) => { const v = (process.env[k] ?? "").trim(); return !!v && v !== "FILL_ME"; };
 export function aiReady() {
-  return has("ANTHROPIC_API_KEY") || has("GEMINI_API_KEY");
+  return has("ANTHROPIC_API_KEY") || has("CURB_SHARED_SECRET") || has("GEMINI_API_KEY");
 }
 
 export async function identify(jpegBase64: string): Promise<Identity> {
-  return has("ANTHROPIC_API_KEY") ? identifyClaude(jpegBase64) : identifyGemini(jpegBase64);
+  if (has("ANTHROPIC_API_KEY")) return identifyClaude(jpegBase64);
+  if (has("CURB_SHARED_SECRET")) return identifyViaBaseline(jpegBase64);
+  return identifyGemini(jpegBase64);
+}
+
+// Through baseline (sanpixel/baseline /api/curbstreets/identify), which holds the Claude key already in use there.
+async function identifyViaBaseline(jpegBase64: string): Promise<Identity> {
+  const base = (process.env.CURB_BASELINE_URL ?? "https://baseline.clocknumbers.com").trim();
+  const r = await fetch(`${base}/api/curbstreets/identify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-curb-key": (process.env.CURB_SHARED_SECRET ?? "").trim() },
+    body: JSON.stringify({ image: jpegBase64 }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const j = (await r.json().catch(() => ({}))) as Partial<Identity> & { error?: string };
+  if (!r.ok) throw new Error(j.error || `baseline ${r.status}`);
+  return tidy(j);
 }
 
 const ClaudeIdentity = z.object({
