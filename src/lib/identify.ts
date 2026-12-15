@@ -1,7 +1,11 @@
 // Curbstreets: names one vehicle from one photo, with a value estimate. Server only.
 //
-// Uses Gemini Flash (GEMINI_API_KEY on Vercel; GEMINI_MODEL to change the model). The answer is a
-// strict JSON object, so the app never has to parse prose.
+// Claude (ANTHROPIC_API_KEY on Vercel) when set, through the Anthropic SDK with structured outputs, so the
+// answer is always schema-valid JSON. Gemini Flash (GEMINI_API_KEY) is the alternative. Either way the
+// app gets the same Identity object.
+import Anthropic from "@anthropic-ai/sdk";
+import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
+import { z } from "zod";
 
 export type Identity = {
   vehicle: boolean;
@@ -48,27 +52,55 @@ const SCHEMA = {
   required: ["vehicle", "make", "model", "body", "confidence", "note"],
 };
 
+const has = (k: string) => { const v = (process.env[k] ?? "").trim(); return !!v && v !== "FILL_ME"; };
 export function aiReady() {
-  const k = (process.env.GEMINI_API_KEY ?? "").trim();
-  return !!k && k !== "FILL_ME";
+  return has("ANTHROPIC_API_KEY") || has("GEMINI_API_KEY");
 }
 
 export async function identify(jpegBase64: string): Promise<Identity> {
-  const key = (process.env.GEMINI_API_KEY ?? "").trim();
-  const model = (process.env.GEMINI_MODEL ?? "gemini-flash-latest").trim();
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ inline_data: { mime_type: "image/jpeg", data: jpegBase64 } }, { text: PROMPT }] }],
-      generationConfig: { temperature: 0.2, responseMimeType: "application/json", responseSchema: SCHEMA, maxOutputTokens: 400 },
-    }),
-    signal: AbortSignal.timeout(15000),
+  return has("ANTHROPIC_API_KEY") ? identifyClaude(jpegBase64) : identifyGemini(jpegBase64);
+}
+
+const ClaudeIdentity = z.object({
+  vehicle: z.boolean(),
+  make: z.string(),
+  model: z.string(),
+  trim: z.string().nullable(),
+  body: z.string(),
+  year_from: z.number().int().nullable(),
+  year_to: z.number().int().nullable(),
+  year_likely: z.number().int().nullable(),
+  confidence: z.number(),
+  value_low: z.number().int().nullable(),
+  value_high: z.number().int().nullable(),
+  note: z.string(),
+});
+
+let anthropic: Anthropic | null = null;
+async function identifyClaude(jpegBase64: string): Promise<Identity> {
+  anthropic ??= new Anthropic({ timeout: 15_000, maxRetries: 1 });
+  // Low effort: one quick look per car. Server-side fallbacks re-run the request on another model if this one declines.
+  const response = await anthropic.beta.messages.parse({
+    model: (process.env.CLAUDE_MODEL ?? "claude-opus-5-5").trim(),
+    max_tokens: 4000,
+    betas: ["server-side-fallback-2026-07-01"],
+    fallbacks: "default",
+    output_config: { effort: "low", format: betaZodOutputFormat(ClaudeIdentity) },
+    messages: [{
+      role: "user",
+      content: [
+        { type: "image", source: { type: "base64", media_type: "image/jpeg", data: jpegBase64 } },
+        { type: "text", text: PROMPT },
+      ],
+    }],
   });
-  if (!r.ok) throw new Error(`Gemini ${r.status}: ${(await r.text()).slice(0, 200)}`);
-  const j = (await r.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
-  const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
-  const o = JSON.parse(text) as Partial<Identity>;
+  if (response.stop_reason === "refusal") throw new Error("The model declined this picture.");
+  const o = response.parsed_output;
+  if (!o) throw new Error("No answer came back.");
+  return tidy(o);
+}
+
+function tidy(o: Partial<Identity>): Identity {
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v) : null);
   return {
     vehicle: !!o.vehicle,
@@ -85,3 +117,22 @@ export async function identify(jpegBase64: string): Promise<Identity> {
     note: String(o.note ?? "").slice(0, 80),
   };
 }
+
+async function identifyGemini(jpegBase64: string): Promise<Identity> {
+  const key = (process.env.GEMINI_API_KEY ?? "").trim();
+  const model = (process.env.GEMINI_MODEL ?? "gemini-flash-latest").trim();
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [{ inline_data: { mime_type: "image/jpeg", data: jpegBase64 } }, { text: PROMPT }] }],
+      generationConfig: { temperature: 0.2, responseMimeType: "application/json", responseSchema: SCHEMA, maxOutputTokens: 400 },
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) throw new Error(`Gemini ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  const j = (await r.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
+  const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
+  return tidy(JSON.parse(text) as Partial<Identity>);
+}
+

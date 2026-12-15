@@ -12,10 +12,12 @@
     "postinstall": "node scripts/copy-mediapipe.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
     "@mediapipe/tasks-vision": "1.2.3",
     "next": "16.3.4",
     "react": "19.2.8",
-    "react-dom": "19.2.8"
+    "react-dom": "19.2.8",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@capacitor/android": "8.6.3",
