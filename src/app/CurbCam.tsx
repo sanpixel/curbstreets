@@ -6,7 +6,8 @@
 // 2. For each vehicle it keeps the sharpest, largest crop from its first half-second and sends only that one
 //    picture to /api/identify (Gemini Flash): make, model, year range, value range. One call per vehicle.
 // 3. Tags are drawn straight onto the page each frame (no React re-render), with a line to the car.
-// 4. A running tally (cars, total value, priciest) and a log of each drive stay on the phone.
+// 4. A running tally (cars, total value, priciest) and a log of each drive stay on the phone. The log also keeps
+//    what the AI looks cost: each car's, each drive's (cars plus the looks that turned out not to be one), all drives'.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ObjectDetector } from "@mediapipe/tasks-vision";
 import { Tracker, type Detection, type Track } from "@/lib/tracker";
@@ -24,7 +25,12 @@ type Car = {
   line?: SVGLineElement;
   dot?: SVGCircleElement;
 };
-type Drive = { started: number; cars: { make: string; model: string; year: string; low: number | null; high: number | null; at: number }[] };
+type Drive = {
+  started: number;
+  cars: { make: string; model: string; year: string; low: number | null; high: number | null; at: number; ai?: number | null }[];
+  ai?: number;    // US dollars spent on AI looks this drive (drives logged before Dec 18, 2026 have none)
+  looks?: number; // AI looks with a known cost, cars or not
+};
 
 const VEHICLES = ["car", "truck", "bus", "motorcycle"];
 const GOLD = 80_000;
@@ -37,6 +43,9 @@ export const money = (n: number) => (n >= 1_000_000 ? `$${(n / 1_000_000).toFixe
 const range = (lo: number | null, hi: number | null) => (lo && hi ? (lo === hi ? money(lo) : `${money(lo)}–${money(hi)}`) : lo || hi ? money((lo || hi)!) : "");
 const mid = (i: Identity | null) => (i && i.value_low && i.value_high ? (i.value_low + i.value_high) / 2 : i?.value_low || i?.value_high || 0);
 const yearText = (i: Identity) => (i.year_likely ? String(i.year_likely) : i.year_from && i.year_to ? `${i.year_from}–${String(i.year_to).slice(2)}` : i.year_from ? String(i.year_from) : "");
+// AI spend: dollars from $0.01 up, cents below that (one look is usually under a cent).
+const cents = (n: number) => `${(n * 100).toFixed(n >= 0.1 ? 0 : n >= 0.01 ? 1 : 2)}¢`;
+const usd = (n: number) => (n >= 0.01 ? `$${n.toFixed(2)}` : cents(n));
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 
 // How sharp a crop is: variance of a Laplacian on a small grey copy. Blurry frames score low.
@@ -121,11 +130,17 @@ export default function CurbCam() {
       if (!r.ok) throw new Error(j.error || "Couldn't name it.");
       car.ident = j as Identity;
       car.status = car.ident.vehicle && car.ident.make ? "done" : "skip";
-      if (car.status === "done" && drive.current) {
-        const i = car.ident;
-        drive.current.cars.push({ make: i.make, model: i.model, year: yearText(i), low: i.value_low, high: i.value_high, at: Date.now() });
-        const all = store.get<Drive[]>("curb.drives", []); all[0] = drive.current; store.set("curb.drives", all);
-        if (settings.current.tick && (i.value_high ?? 0) >= 100_000) beep();
+      const spent = typeof car.ident.ai?.usd === "number" ? car.ident.ai.usd : null;
+      const d = drive.current;
+      if (d) {
+        // Every look costs, a car or not, so the drive's AI total counts them all.
+        if (spent !== null) { d.ai = (d.ai ?? 0) + spent; d.looks = (d.looks ?? 0) + 1; }
+        if (car.status === "done") {
+          const i = car.ident;
+          d.cars.push({ make: i.make, model: i.model, year: yearText(i), low: i.value_low, high: i.value_high, at: Date.now(), ai: spent });
+          if (settings.current.tick && (i.value_high ?? 0) >= 100_000) beep();
+        }
+        if (spent !== null || car.status === "done") { const all = store.get<Drive[]>("curb.drives", []); all[0] = d; store.set("curb.drives", all); }
       }
       recount();
     } catch (e) {
@@ -299,10 +314,17 @@ export default function CurbCam() {
       {panel === "log" && (
         <section className="panel">
           <h2>Drives</h2>
+          {(() => {
+            const paid = drives.filter((d) => typeof d.ai === "number");
+            if (!paid.length) return null;
+            const spent = paid.reduce((a, d) => a + (d.ai ?? 0), 0), looks = paid.reduce((a, d) => a + (d.looks ?? 0), 0);
+            return <p className="fine">AI cost so far: {usd(spent)} for {looks} {looks === 1 ? "look" : "looks"}{looks ? `, about ${cents(spent / looks)} each` : ""}.</p>;
+          })()}
           {drives.length ? drives.map((d) => (
             <details key={d.started}>
-              <summary>{new Date(d.started).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} · {d.cars.length} cars · {money(Math.round(driveTotal(d)))}</summary>
-              <ul>{d.cars.map((c, i) => <li key={i}>{c.year} {c.make} {c.model} <span>{range(c.low, c.high)}</span></li>)}</ul>
+              <summary>{new Date(d.started).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} · {d.cars.length} cars · {money(Math.round(driveTotal(d)))}{typeof d.ai === "number" && <small className="ai"> · AI {usd(d.ai)}</small>}</summary>
+              <ul>{d.cars.map((c, i) => <li key={i}>{c.year} {c.make} {c.model} <span>{range(c.low, c.high)}{typeof c.ai === "number" && <small className="ai">AI {cents(c.ai)}</small>}</span></li>)}</ul>
+              {typeof d.ai === "number" && (d.looks ?? 0) > d.cars.length && <p className="fine">AI {usd(d.ai)} for {d.looks} looks: {d.cars.length} cars, {(d.looks ?? 0) - d.cars.length} that weren't.</p>}
               <button onClick={() => share(`${money(Math.round(driveTotal(d)))} of cars passed me (${d.cars.length} cars).`)}>Share this drive</button>
             </details>
           )) : <p className="fine">No drives yet. Tap Start.</p>}

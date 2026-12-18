@@ -20,7 +20,30 @@ export type Identity = {
   value_low: number | null; // US dollars, private-party, typical mileage, average condition
   value_high: number | null;
   note: string;
+  ai?: AiCost; // what this one look cost (tokens and US dollars), kept in the drive log
 };
+export type AiCost = { model: string; input_tokens: number; output_tokens: number; usd: number | null };
+
+// US dollars per million tokens, [input, output], Claude API list prices (Nov 2026). Thinking bills as output.
+// First match wins, so longer ids come before their prefixes.
+const PRICE: [string, number, number][] = [
+  ["claude-opus-5-5", 4, 20], ["claude-opus-5", 5, 25], ["claude-opus-4-8", 5, 25], ["claude-opus-4-7", 5, 25], ["claude-opus-4-6", 5, 25],
+  ["claude-fable-5-2", 8, 40], ["claude-mythos-5-2", 8, 40], ["claude-fable-5", 10, 50], ["claude-mythos-5", 10, 50],
+  ["claude-sonnet-5", 2, 10], ["claude-sonnet-4-6", 3, 15], ["claude-haiku-5-5", 0.1, 0.5], ["claude-haiku-4-5", 1, 5],
+];
+type Usage = { input_tokens: number; output_tokens: number; cache_creation_input_tokens?: number | null; cache_read_input_tokens?: number | null };
+function claudeCost(model: string, u: Usage): AiCost {
+  const p = PRICE.find(([id]) => model.startsWith(id));
+  const input = u.input_tokens + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
+  const usd = p ? (u.input_tokens + 1.25 * (u.cache_creation_input_tokens ?? 0) + 0.1 * (u.cache_read_input_tokens ?? 0)) * p[1] / 1e6 + u.output_tokens * p[2] / 1e6 : null;
+  return { model, input_tokens: input, output_tokens: u.output_tokens, usd: usd === null ? null : Math.round(usd * 1e6) / 1e6 };
+}
+// A cost that came over the wire (from baseline), checked field by field.
+function wireCost(v: unknown): AiCost | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>, n = (x: unknown) => (typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : null);
+  return { model: String(o.model ?? "").slice(0, 60), input_tokens: n(o.input_tokens) ?? 0, output_tokens: n(o.output_tokens) ?? 0, usd: n(o.usd) };
+}
 
 const PROMPT = `You are looking at one photo of a single road vehicle cropped from a phone camera, often from a moving car, sometimes blurred or partly hidden.
 Identify it. Answer only with JSON matching the schema.
@@ -74,7 +97,7 @@ async function identifyViaBaseline(jpegBase64: string): Promise<Identity> {
   });
   const j = (await r.json().catch(() => ({}))) as Partial<Identity> & { error?: string };
   if (!r.ok) throw new Error(j.error || `baseline ${r.status}`);
-  return tidy(j);
+  return { ...tidy(j), ai: wireCost(j.ai) };
 }
 
 const ClaudeIdentity = z.object({
@@ -113,7 +136,7 @@ async function identifyClaude(jpegBase64: string): Promise<Identity> {
   if (response.stop_reason === "refusal") throw new Error("The model declined this picture.");
   const o = response.parsed_output;
   if (!o) throw new Error("No answer came back.");
-  return tidy(o);
+  return { ...tidy(o), ai: claudeCost(response.model, response.usage) };
 }
 
 function tidy(o: Partial<Identity>): Identity {
@@ -147,8 +170,14 @@ async function identifyGemini(jpegBase64: string): Promise<Identity> {
     signal: AbortSignal.timeout(15000),
   });
   if (!r.ok) throw new Error(`Gemini ${r.status}: ${(await r.text()).slice(0, 200)}`);
-  const j = (await r.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
+  const j = (await r.json()) as {
+    candidates?: { content?: { parts?: { text?: string }[] } }[];
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
+  };
   const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
-  return tidy(JSON.parse(text) as Partial<Identity>);
+  const u = j.usageMetadata ?? {};
+  // Tokens only: no Gemini price is kept here, so the log shows no dollar figure for these looks.
+  const ai: AiCost = { model, input_tokens: u.promptTokenCount ?? 0, output_tokens: (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0), usd: null };
+  return { ...tidy(JSON.parse(text) as Partial<Identity>), ai };
 }
 
